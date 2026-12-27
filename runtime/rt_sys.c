@@ -108,7 +108,7 @@ static uint8_t planes[4][65536];
 static uint8_t latch[4];
 static uint8_t seq_idx, seq[8] = {0, 0, 0x0f, 0, 0x0e};
 static uint8_t gc_idx, gc[16] = {[8] = 0xff};
-static uint8_t crtc_idx, crtc[32] = {[0x13] = 40, [0x09] = 0x41, [0x12] = 0x8f};
+static uint8_t crtc_idx, crtc[32] = {[0x13] = 40, [0x09] = 0x41, [0x12] = 0x8f, [0x18] = 0xff};
 static uint8_t att_idx, att[32], att_flip;
 static uint8_t dac[256][3], dac_widx, dac_ridx, dac_comp, dac_rcomp;
 static int vga_mode = 3;
@@ -205,6 +205,7 @@ static void vga_set_mode(int mode) {
     if (mode == 0x13) {
         seq[2] = 0x0f; seq[4] = 0x0e; gc[5] = 0x40; gc[8] = 0xff; crtc[0x13] = 40; crtc[0x14] = 0x40; crtc[0x17] = 0xa3;
         crtc[0x0c] = crtc[0x0d] = 0; crtc[0x09] = 0x41; crtc[0x12] = 0x8f; crtc[0x06] = 0xbf; crtc[0x07] = 0x1f;
+        crtc[0x18] = 0xff;  // line compare at its BIOS value (with 0x07/0x09 overflow: 0x3ff, no split)
         for (int i = 0; i < 256; i++) { dac[i][0] = dac[i][1] = dac[i][2] = (uint8_t)((i & 63)); }
     }
 }
@@ -228,13 +229,20 @@ static void vga_render(void) {
     }
     uint32_t start = (crtc[0x0c] << 8) | crtc[0x0d];
     uint32_t pitch = crtc[0x13] * 2;
-    for (int y = 0; y < h; y++)
+    // Line compare (split screen): after scanline LC the card restarts at video address 0. The game
+    // keeps its bottom panels there (fare offer, driving dashboard with the compass), below the pages
+    // it flips. LC is 10 bits: CRTC 0x18, bit 8 in 0x07 bit 4, bit 9 in 0x09 bit 6.
+    int lc = crtc[0x18] | ((crtc[0x07] & 0x10) << 4) | ((crtc[0x09] & 0x40) << 3);
+    int split = (lc + 1) / maxscan;
+    for (int y = 0; y < h; y++) {
+        uint32_t row = y < split ? start + y * pitch : (uint32_t)(y - split) * pitch;
         for (int x = 0; x < SCR_W; x++) {
             uint8_t c;
             if (chain4()) { uint32_t o = y * 320 + x; c = planes[o & 3][(o >> 2) & 0xffff]; }
-            else c = planes[x & 3][(start + y * pitch + (x >> 2)) & 0xffff];
+            else c = planes[x & 3][(row + (x >> 2)) & 0xffff];
             framebuf[y * SCR_W + x] = pal[c];
         }
+    }
 }
 
 // ================================================================ ports
