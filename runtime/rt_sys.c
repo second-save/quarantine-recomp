@@ -593,7 +593,13 @@ static void dpmi(void) {
     case 0x0e00: SETAX(0x4d); ok(); return;
     case 0x0e01: ok(); return;
     }
-    rt_fatal("DPMI %04x not implemented", ax);
+    // Unknown function: fail it the way a DPMI host does (CF=1, AX=8001h "unsupported function")
+    // instead of aborting. Quarantine's shutdown restores the timer vector with AX=2508h through
+    // int 31h (a bug in the game: setup uses int 21h), which DOS/4GW rejects and the game ignores.
+    // Logged once per function, so new calls still show up.
+    static uint8_t warned[0x10000];
+    if (!warned[ax]) { warned[ax] = 1; fprintf(stderr, "DPMI %04x not implemented: returning error 8001h\n", ax); }
+    err(0x8001);
 }
 
 // ================================================================ int dispatch
