@@ -411,6 +411,11 @@ static void dos_int21(void) {
         int h = EBX & 0xffff; uint32_t a = SB[3] + EDX, n = ECX;
         if (h == 1 || h == 2) { fwrite(MEM + a, 1, n, h == 1 ? stdout : stderr); EAX = n; ok(); return; }
         if (h >= 64 || dos_fd[h] < 0) { err(6); return; }
+        if (n == 0) {   // DOS: writing 0 bytes truncates (or extends) the file at the current position
+            off_t pos = lseek(dos_fd[h], 0, SEEK_CUR);
+            if (pos < 0 || ftruncate(dos_fd[h], pos) < 0) { err(5); return; }
+            EAX = 0; ok(); return;
+        }
         ssize_t r = write(dos_fd[h], MEM + a, n);
         if (r < 0) { err(5); return; }
         EAX = (uint32_t)r; ok(); return;

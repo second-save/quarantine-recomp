@@ -243,3 +243,146 @@ print('by mnemonic:', by_mn.most_common(30))
 for (m, o), lst in list(fails.items())[:60]:
     regs, fl, d = lst[0]
     print('  %-8s %-40s %s' % (m, o, '; '.join(d)[:150]))
+
+# ================================================================ x87 part
+# The x87 instructions the game uses that only touch the FPU stack, memory and the condition codes:
+# loads and stores (not the integer stores, which round by the control word), arithmetic with and
+# without pop, fxch, fchs, fabs and the compares. Each vector sets an FPU stack (ST(0)-ST(5) holding
+# values, two slots free for pushes) with small values that are exact in both formats; Unicorn runs
+# with the game's control word 0x127f (53-bit precision), so its 80-bit results equal the doubles.
+X87 = {'fld', 'fild', 'fst', 'fstp', 'fadd', 'fsub', 'fsubr', 'fmul', 'fdiv', 'fdivr', 'faddp', 'fsubp',
+       'fsubrp', 'fmulp', 'fdivp', 'fdivrp', 'fiadd', 'fisub', 'fimul', 'fidiv', 'fxch', 'fchs', 'fabs',
+       'fld1', 'fldz', 'fcom', 'fcomp', 'fcompp', 'fucom', 'fucomp', 'fucompp'}
+COMPARES = {'fcom', 'fcomp', 'fcompp', 'fucom', 'fucomp', 'fucompp'}
+def pick87(i):
+    if i.mnemonic not in X87: return False
+    for op in i.operands:
+        if op.type == X86_OP_MEM:
+            if op.size not in ((2, 4) if i.mnemonic.startswith('fi') else (4, 8)): return False
+            if op.mem.segment and i.reg_name(op.mem.segment) in ('fs', 'gs', 'cs'): return False
+            for r in (op.mem.base, op.mem.index):
+                if r and rc.REGMAP.get(i.reg_name(r), (0, 32))[1] == 16: return False
+    return True
+uniq87 = {}
+for a in sorted(rc.seen):
+    i = rc.dis(a)
+    if i is not None and pick87(i) and bytes(i.bytes) not in uniq87: uniq87[bytes(i.bytes)] = i
+tests87 = []; src87 = ['#include "../../runtime/rt.h"']
+for i in uniq87.values():
+    try: lines, _ = em.insn(i)
+    except Exception: continue
+    if any('rt_unimpl' in l or 'goto' in l or 'return' in l for l in lines): continue
+    src87.append('static void t_%d(void) { %s }' % (len(tests87), ' '.join(lines))); tests87.append(i)
+src87.append('void (*const TESTS[])(void) = {%s};' % ','.join('t_%d' % k for k in range(len(tests87))))
+src87.append('const int NTESTS = %d;' % len(tests87))
+print('x87 instructions under test:', len(tests87))
+open(os.path.join(tdir, 'tests87.c'), 'w').write('\n'.join(src87) + '\n')
+open(os.path.join(tdir, 'harness87.c'), 'w').write(r'''
+#include "../../runtime/rt.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+extern void (*const TESTS[])(void); extern const int NTESTS;
+uint32_t R[8]; uint16_t S[6]; uint32_t SB[6]; uint32_t DF, IF = 1; uint8_t *MEM;
+uint32_t fl_op, fl_sz, fl_a, fl_b, fl_res, fl_c, fl_expl; double FPR[8]; uint32_t FPU_TOP, FPU_CW = 0x127f, FPU_CC;
+volatile int irq_pending; uint32_t SH[16]; int SHP = 1;
+static inline uint8_t pat(uint32_t a) { return (uint8_t)((a * 2654435761u) >> 24); }
+uint8_t vga_read(uint32_t a) { return MEM[a]; } void vga_write(uint32_t a, uint8_t v) { MEM[a] = v; }
+void set_sreg(int s, uint16_t sel) { S[s] = sel; } _Noreturn void rt_fatal(const char *f, ...) { printf("FATAL %s\n", f); exit(1); }
+void rt_unimpl(uint32_t a, const char *w) { rt_fatal(w); }
+int main(void) {
+    MEM = malloc(MEM_SIZE + 64);
+    for (uint32_t a = 0; a < MEM_SIZE; a++) MEM[a] = pat(a);
+    struct { uint32_t idx, r[8], top, ea, pad; double fpr[8]; uint8_t m[8]; } in;
+    while (fread(&in, sizeof in, 1, stdin) == 1) {
+        for (int k = 0; k < 8; k++) R[k] = in.r[k];
+        set_eflags(0x202); DF = 0;
+        FPU_TOP = in.top; FPU_CC = 0; memcpy(FPR, in.fpr, sizeof FPR);
+        memcpy(MEM + in.ea, in.m, 8);
+        TESTS[in.idx]();
+        uint32_t out[10]; for (int k = 0; k < 8; k++) out[k] = R[k]; out[8] = FPU_TOP; out[9] = FPU_CC;
+        fwrite(out, 4, 10, stdout); fwrite(FPR, sizeof FPR, 1, stdout); fwrite(MEM + in.ea, 1, 8, stdout);
+        for (uint32_t a = in.ea; a < in.ea + 8; a++) MEM[a] = pat(a);
+    }
+    return 0;
+}
+''')
+exe87 = os.path.join(tdir, 'harness87')
+subprocess.check_call(cmd[:5] + ['-o', exe87, os.path.join(tdir, 'harness87.c'), os.path.join(tdir, 'tests87.c'),
+                                 os.path.join(tdir, 'core_subset.c'), '-lm'])
+
+def to80(d):
+    b = struct.unpack('<Q', struct.pack('<d', d))[0]
+    s, e, f = b >> 63, (b >> 52) & 0x7ff, b & ((1 << 52) - 1)
+    if e == 0 and f == 0: return (0, s << 15)
+    return ((1 << 63) | (f << 11), (s << 15) | (e - 1023 + 16383))
+def from80(t):
+    m, se = t; s, e = se >> 15, se & 0x7fff
+    if e == 0x7fff: return float('-inf' if s else 'inf') if m << 1 == 0 else float('nan')
+    if m == 0: return -0.0 if s else 0.0
+    return (-1.0) ** s * m * 2.0 ** (e - 16383 - 63)
+VALS = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 10.0, 0.5, 1.5, 2.5, -1.0, -2.0, -3.0, -0.5, -1.5]
+vec87 = []; meta87 = []
+for k, i in enumerate(tests87):
+    for run in range(RUNS * 2):
+        regs = [rnd.getrandbits(32) for _ in range(8)]
+        for op in i.operands:
+            if op.type == X86_OP_MEM:
+                if op.mem.base: regs[rc.REGMAP[i.reg_name(op.mem.base)][0]] = MEMBASE + rnd.randrange(0, 0x40000)
+                if op.mem.index: regs[rc.REGMAP[i.reg_name(op.mem.index)][0]] = rnd.randrange(0, 0x400)
+        regs[4] = 0x300000 + rnd.randrange(0, 64) * 4
+        e = ea_of(i, regs)
+        if e is not None and (0xA0000 <= e < 0xB0000 or e + 8 > (64 << 20) - 0x2000): continue
+        if e is None: e = 0x100000
+        top = rnd.randrange(8)
+        fpr = [rnd.choice(VALS) for _ in range(8)]
+        mem_op = next((op for op in i.operands if op.type == X86_OP_MEM), None)
+        m = bytes(8)
+        if mem_op is not None:
+            v = rnd.choice(VALS)
+            if i.mnemonic.startswith('fi'): m = struct.pack('<h' if mem_op.size == 2 else '<i', rnd.choice([-7, -3, -1, 1, 2, 5, 9, 12])) + bytes(8 - mem_op.size)
+            else: m = struct.pack('<f' if mem_op.size == 4 else '<d', v) + bytes(8 - mem_op.size)
+            m = m if not i.mnemonic.startswith('fst') else bytes(patwin(e, 8))
+        vec87.append(struct.pack('<12I8d8s', k, *regs, top, e, 0, *fpr, m)); meta87.append((k, regs, top, e, fpr, m))
+print('x87 vectors:', len(vec87))
+u87 = []
+for k, regs, top, e, fpr, m in meta87:
+    i = tests87[k]
+    uc.mem_write(CODE, bytes(i.bytes))
+    for r, v in zip(UREGS, regs): uc.reg_write(r, v)
+    uc.reg_write(UC_X86_REG_EFLAGS, 0x202)
+    uc.reg_write(UC_X86_REG_FPCW, 0x127f)
+    uc.reg_write(UC_X86_REG_FPSW, top << 11)
+    for p in range(8): uc.reg_write(UC_X86_REG_FP0 + p, to80(fpr[p]))
+    uc.reg_write(UC_X86_REG_FPTAG, (3 << (2 * ((top + 6) & 7))) | (3 << (2 * ((top + 7) & 7))))   # ST(6), ST(7) empty
+    uc.mem_write(e, m)
+    cur_wins[0] = [e - 88]; wr_out[0] = False
+    try: uc.emu_start(CODE, CODE + i.size, timeout=100000); bad = False
+    except UcError: bad = True
+    sw = uc.reg_read(UC_X86_REG_FPSW)
+    u87.append((bad, [uc.reg_read(r) for r in UREGS], (sw >> 11) & 7, sw & 0x4500,
+                [from80(uc.reg_read(UC_X86_REG_FP0 + p)) for p in range(8)], bytes(uc.mem_read(e, 8))))
+    uc.mem_write(e, patwin(e, 8))
+pr = subprocess.run([exe87], input=b''.join(vec87), capture_output=True); res87 = pr.stdout
+if pr.returncode: print('x87 harness rc', pr.returncode, res87[-120:].split(b'FATAL')[-1][:80] if b'FATAL' in res87 else '')
+REC87 = 40 + 64 + 8
+fails87 = collections.defaultdict(list)
+for n, (k, regs, top, e, fpr, m) in enumerate(meta87):
+    i = tests87[k]
+    bad, ur, utop, ucc, ufpr, um = u87[n]
+    rec = res87[n * REC87:(n + 1) * REC87]
+    if len(rec) < REC87: print('x87 harness output truncated at', n); fails87[('harness', '')].append(None); break
+    if bad: continue
+    out = struct.unpack_from('<10I', rec); cfpr = struct.unpack_from('<8d', rec, 40); cm = rec[104:112]
+    diffs = []
+    if list(out[:8]) != ur: diffs.append('registers')
+    if out[8] != utop: diffs.append('top c=%d u=%d' % (out[8], utop))
+    cst = [cfpr[(out[8] + s) & 7] for s in range(8)]; ust = [ufpr[(utop + s) & 7] for s in range(8)]
+    if cst != ust: diffs.append('stack c=%s u=%s' % (cst[:4], ust[:4]))
+    if i.mnemonic in COMPARES and (out[9] & 0x4500) != ucc: diffs.append('cc c=%04x u=%04x' % (out[9] & 0x4500, ucc))
+    size = next((op.size for op in i.operands if op.type == X86_OP_MEM), 0)
+    if i.mnemonic.startswith('fst') and size and cm[:size] != um[:size]: diffs.append('mem')
+    if diffs: fails87[(i.mnemonic, i.op_str)].append((top, fpr, diffs))
+print('x87 instructions with mismatches: %d / %d' % (len(fails87), len(tests87)))
+for (mn, o), lst in list(fails87.items())[:40]:
+    print('  %-8s %-30s %s' % (mn, o, '; '.join(lst[0][2])[:150] if lst[0] else ''))

@@ -112,7 +112,8 @@ They download SDL3 (version pinned in the scripts) into `release/cache/`. The ve
 - `tools/extract.py` — CD image extractor (.cue/.bin or .nrg; ISO 9660 + CD audio to WAV; `--exe-only` for the build)
 - `tools/le.py` — LE loader (objects, fixups, rebasing)
 - `tools/recomp.py` — the recompiler: function discovery + x86 → C emitter, writes `gen/`
-- `tools/difftest.py` — differential test of every instruction form against Unicorn
+- `tools/difftest.py` — differential test of every instruction form against Unicorn, x87 register and
+  memory forms included
   (`tools/.venv/bin/python -I tools/difftest.py extracted/cd/SKIPIT.EXE`)
 - `runtime/` — `rt.h` (CPU state, lazy flags, ALU), `rt_core.c` (dispatch, interrupts, string ops, x87),
   `rt_sys.c` (DOS/DPMI/BIOS, VGA, ports, SDL frontend), `rt_cd.c` (MSCDEX + CD audio),

@@ -576,7 +576,10 @@ class Emitter:
             if len(ops) == 0:
                 d, s = 1, 0
             elif len(ops) == 1:
-                d, s = 0, ops[0].reg - X86_REG_ST0
+                # One register operand: ST(0) op= ST(i) for the D8 forms, but ST(i) op= ST(0) for the
+                # popping DE forms (faddp st(i) ... fdivrp st(i)), which Capstone also lists as just st(i).
+                r = ops[0].reg - X86_REG_ST0
+                d, s = (r, 0) if pop else (0, r)
             else:
                 d, s = ops[0].reg - X86_REG_ST0, ops[1].reg - X86_REG_ST0
             L = ['ST(%d) = %s;' % (d, comb('ST(%d)' % d, 'ST(%d)' % s))]
@@ -605,7 +608,8 @@ class Emitter:
         if m == 'frndint': return ['ST(0) = fpu_round(ST(0));']
         if m == 'fyl2x': return ['ST(1) = ST(1) * log2(ST(0)); fpu_pop();']
         if m == 'fxch':
-            r = ops[0].reg - X86_REG_ST0 if ops else 1
+            regs = [op.reg - X86_REG_ST0 for op in ops if op.type == X86_OP_REG]
+            r = max(regs) if regs else 1   # Capstone lists fxch st(i) as st(0), st(i)
             return ['{ double t = ST(0); ST(0) = ST(%d); ST(%d) = t; }' % (r, r)]
         if m in ('fninit', 'finit'): return ['fpu_init();']
         if m in ('fnsave', 'fsave'): return ['fpu_save(%s);' % ea(i, ops[0])]
