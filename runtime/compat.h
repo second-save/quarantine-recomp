@@ -3,6 +3,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <fcntl.h>
 #include <sys/types.h>
 #ifndef O_BINARY
@@ -10,6 +11,9 @@
 #endif
 
 void host_sleep_ns(uint64_t ns);          // precise-ish sleep (1 ms timer resolution on Windows)
+// tmpfile() that works for a normal user on Windows too: msvcrt.dll's creates its file in the root of
+// the current drive, where only an administrator may write. Elsewhere it is plain tmpfile().
+FILE *host_tmpfile(void);
 
 #ifdef _WIN32
 #include <io.h>

@@ -14,6 +14,10 @@ void host_sleep_ns(uint64_t ns) {
 #endif
 }
 
+#ifndef _WIN32
+FILE *host_tmpfile(void) { return tmpfile(); }
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -32,6 +36,19 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off) {
 }
 
 char *realpath(const char *path, char *resolved) { return _fullpath(resolved, path, 1024); }
+
+// A uniquely named file in the user's temp folder (%TEMP%), opened with _O_TEMPORARY so Windows deletes
+// it when the last handle to it is closed, also if the program crashes.
+FILE *host_tmpfile(void) {
+    wchar_t dir[MAX_PATH + 1], name[MAX_PATH + 1];
+    DWORD n = GetTempPathW(MAX_PATH + 1, dir);
+    if (n == 0 || n > MAX_PATH || !GetTempFileNameW(dir, L"qua", 0, name)) return NULL;
+    int fd = _wopen(name, _O_RDWR | _O_BINARY | _O_TEMPORARY);
+    if (fd < 0) { DeleteFileW(name); return NULL; }
+    FILE *f = _fdopen(fd, "w+b");
+    if (!f) _close(fd);
+    return f;
+}
 
 // DOS-style wildcard match (* and ?), optionally case-insensitive.
 int fnmatch(const char *p, const char *s, int flags) {

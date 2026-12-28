@@ -304,6 +304,30 @@ static int copy_file(const char *src, const char *dst) {
     while ((r = read(in, buf, sizeof buf)) > 0) if (write(out, buf, r) != r) { rc = -1; break; }
     close(in); close(out); return rc;
 }
+// Files that the game's installer (INSTALL.EXE) writes and the recomp never installs. The game reads
+// them at startup, so when neither the save nor the data directory has one, serve these contents.
+// cd.dat and normal.dat only need the terminator the game scans for: without it the scan
+// runs off its zeroed buffer and writes a NUL into the car file table (invisible / scrambled cars).
+// cdtype.dat 01 00 = full hard-disk install, so the game doesn't stop the CD music before loads.
+static const struct { const char *name; const char *data; int len; } builtin_files[] = {
+    {"cdtype.dat", "\x01\x00", 2},
+    {"cd.dat", " ", 1},
+    {"normal.dat", " ", 1},
+};
+static int builtin_open(const char *dos_name) {
+    const char *b = base_of(dos_name);
+    for (size_t i = 0; i < sizeof builtin_files / sizeof builtin_files[0]; i++) {
+        if (strcasecmp(b, builtin_files[i].name)) continue;
+        FILE *t = host_tmpfile(); if (!t) return -1;
+        int fd = -1;
+        if (fwrite(builtin_files[i].data, 1, builtin_files[i].len, t) == (size_t)builtin_files[i].len && fflush(t) == 0)
+            fd = dup(fileno(t));
+        fclose(t);
+        if (fd >= 0) lseek(fd, 0, SEEK_SET);
+        return fd;
+    }
+    return -1;
+}
 static void read_cstr(uint32_t a, char *out, int n) { int k = 0; for (; k < n - 1; k++) { out[k] = RD8(a + k); if (!out[k]) break; } out[k] = 0; }
 static int new_handle(int fd) { for (int h = 5; h < 64; h++) if (dos_fd[h] < 0) { dos_fd[h] = fd; return h; } return -1; }
 
@@ -390,6 +414,10 @@ static void dos_int21(void) {
         if (found) {
             fd = open(hp, mode == 0 ? O_RDONLY | O_BINARY : O_RDWR | O_BINARY);
             if (fd < 0 && mode) fd = open(hp, O_RDONLY | O_BINARY);
+        }
+        if (!found && mode == 0 && (fd = builtin_open(name)) >= 0) {
+            LOG("open %s (mode 0) -> built-in fd %d\n", name, fd);
+            SETAX(new_handle(fd)); ok(); return;
         }
         LOG("open %s (mode %d) -> %s fd %d\n", name, mode, found ? hp : "(not found)", fd);
         if (fd < 0) { err(2); return; }
