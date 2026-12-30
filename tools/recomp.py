@@ -251,6 +251,21 @@ IDLE = set(map(A, {0x110784, 0x1133c9,           # wait for a key (kbhit loop)
 # should map to driving controls rather than menu keys.
 HOOKS[A(0x12cb64)] = 'pad_game_frame();'
 
+# The main menu's loop first calls "any key pressed?", only to reset its idle timer, and reads Up/Down/Enter
+# later in the same pass. The routine also clears the key it finds, so a press that arrived before or during
+# the call was lost: about every second one, now that drawing a pass takes under a millisecond. For that one
+# caller, answer without clearing (the key handler clears each key on release). Found by instruction bytes,
+# so there are no per-version addresses.
+_kbhit = re.search(rb'\x53\x52\x55\x89\xe5\x31\xc0\x66\x3d\x80\x00.{8}\x0f\xbf\xd0\x80\xba(....)\x00', MEM, re.S)
+_menu = [CB + m.start() + 5 for m in re.finditer(rb'\xe8(....)\x85\xc0\x74\x09\x66\x89\x1d....\xeb', MEM, re.S)
+         if _kbhit and m.start() + 5 + struct.unpack('<i', m.group(1))[0] == _kbhit.start()]
+if len(_menu) == 1:
+    _keys = struct.unpack('<I', _kbhit.group(1))[0]     # one "pressed" byte for each of 128 scancodes
+    HOOKS[CB + _kbhit.start()] = ('if (RD32(SB[2] + ESP) == 0x%x) { R[0] = 0; for (int k = 0; k < 0x80; k++) '
+                                  'if (MEM[0x%x + k]) R[0] = 1; RET(0); return; }' % (_menu[0], _keys))
+else:
+    print('warning: main menu key check not found, menu key presses may get lost')
+
 # HMI SOS API entry points, emulated in runtime/rt_snd.c (value = bytes the callee pops).
 for _a, _n in {0x155194: 0, 0x15532d: 8, 0x155b9c: 0, 0x1552c2: 0, 0x1561d5: 0, 0x15623d: 0,
                0x15626b: 0x10, 0x156acf: 0, 0x156fb8: 0, 0x1575d1: 0, 0x157637: 0, 0x157e7d: 0,
